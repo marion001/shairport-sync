@@ -1,6 +1,6 @@
-# VBot Assistant – Build Shairport Sync 5.6.1
+# VBot Assistant – Build Shairport Sync 5.6.3
 
-Tài liệu này hướng dẫn build, cài đặt và kiểm tra Shairport Sync 5.6.1 có phần mở rộng VBot ALSA/D-Bus trên Raspberry Pi OS hoặc Debian.
+Tài liệu này hướng dẫn build, cài đặt và kiểm tra Shairport Sync 5.6.3 có phần mở rộng VBot ALSA/D-Bus trên Raspberry Pi OS hoặc Debian.
 
 ## 1. Các file đã tùy biến
 
@@ -30,7 +30,7 @@ Nếu không cần MQTT, bỏ `--with-mqtt-client` và có thể bỏ `libmosqui
 
 ## 3. Chuẩn bị source
 
-**AirPlay 2 của bản 5.6.1 yêu cầu NQPTP SMI 11.** Kiểm tra bằng `nqptp -V`.
+**AirPlay 2 của bản 5.6.3 yêu cầu NQPTP SMI 11.** Kiểm tra bằng `nqptp -V`.
 Nếu đang dùng SMI 10, cần build/cài NQPTP mới trước khi chạy bản này:
 
 ```bash
@@ -55,9 +55,11 @@ chmod +x verify-gitversion
 sed -i 's/\r$//' verify-gitversion
 ```
 
-Source tải từ ZIP có thể không chứa `.git`, vì vậy phần git revision trong `shairport-sync -V` có thể là `NA`. Phiên bản source này được khai báo là `5.6.1` trong `configure.ac`.
+Source tải từ ZIP có thể không chứa `.git`, vì vậy phần git revision trong `shairport-sync -V` có thể là `NA`. Phiên bản source này được khai báo là `5.6.3` trong `configure.ac`.
 
 ## 4. Configure và build
+
+Nếu build lại trên source đã configure trước đó, chạy `make distclean` (nếu mục tiêu này có sẵn), sau đó `autoreconf -fi`, configure và build để tránh dùng file generated cũ. Nếu compiler báo lỗi symbol chưa khai báo trong `audio_alsa.c`, hãy cập nhật đồng bộ cả ba file tích hợp từ cùng một bản source.
 
 ```bash
 make clean 2>/dev/null || true
@@ -280,13 +282,8 @@ Build thành công chỉ xác nhận XML, callback và symbol khớp nhau. Trên
 
 Chi tiết triển khai nằm trong `VBot_ALSA_DBus_Manual_Update_Guide.md`.
 
-## 11. Ki?m tra b?n t?ch h?p 5.6.1
+## 11. Trạng thái xác minh
 
-?? ??i chi?u ch? k? XML, n?m signal handler v? c?c h?m complete t??ng ?ng.
-?? bi?n d?ch ri?ng c?c h?m x? l? gain/PCM b?ng GCC v?i `-Wall -Wextra -Werror`
-v? UndefinedBehaviorSanitizer: ??t 560 tr??ng h?p PCM 8/16/24/32-bit,
-signed/unsigned, LE/BE v? c?c gi? tr? bi?n gain (?m, 0, 70, 100, NaN, v? c?c).
+Build thành công xác nhận mã nguồn, XML và callback D-Bus được biên dịch/liên kết. Trên Raspberry Pi hoặc Debian có ALSA thật, vẫn cần chạy các lệnh và kiểm tra việc đóng/mở PCM handle như ở mục 10. `git diff --check` không thay thế build hoặc kiểm thử runtime.
 
-Ch?a build to?n b? binary ho?c ki?m tra D-Bus/ALSA tr?n thi?t b? th?t trong
-l?n t?ch h?p n?y: WSL hi?n thi?u Autotools, gdbus-codegen v? c?c th? vi?n ph?t tri?n.
-C?n th?c hi?n c?c b??c build v? ki?m th? runtime ph?a tr?n tr?n Raspberry Pi/Debian.
+Nếu gặp lỗi như `permissible_configuration_check_done`, `alsa_handle` hoặc `get_permissible_configuration_settings` chưa khai báo trong `audio_alsa.c`, hãy cập nhật đồng bộ cả ba file tích hợp rồi chạy lại `autoreconf -fi`, configure và build.

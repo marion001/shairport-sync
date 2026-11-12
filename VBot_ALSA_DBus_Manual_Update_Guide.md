@@ -1,6 +1,6 @@
-# Hướng dẫn port VBot ALSA/D-Bus cho Shairport Sync 5.6.1
+# Hướng dẫn port VBot ALSA/D-Bus cho Shairport Sync 5.6.3
 
-Tài liệu này mô tả phần mở rộng VBot đang dùng trong source Shairport Sync 5.6.1 ở thư mục hiện tại. Bản port chỉ sửa ba file mã nguồn:
+Tài liệu này mô tả phần mở rộng VBot trong source Shairport Sync 5.6.3. Phần tích hợp chỉ sửa ba file mã nguồn:
 
 - `dbus/org.gnome.ShairportSync.xml`
 - `dbus/dbus-service.c`
@@ -92,9 +92,9 @@ g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-disable-open-alsa",
 Trạng thái mặc định:
 
 ```c
-static int vbot_open_alsa = 1;
-static int vbot_silent = 0;
-static double vbot_gain = 1.0;
+static int vbot_alsa_open_allowed = 1;
+static int vbot_alsa_muted = 0;
+static double vbot_alsa_gain = 1.0;
 ```
 
 Mọi lần đọc hoặc ghi ba biến này diễn ra khi giữ `alsa_mutex`. Không dùng `volatile` để đồng bộ giữa luồng D-Bus, luồng phát và luồng giữ DAC hoạt động.
@@ -115,9 +115,9 @@ int vbot_alsa_set_enabled(int enabled);
 
 ## 5. Chặn và mở ALSA
 
-Kiểm tra `vbot_open_alsa` phải nằm ở tất cả các đường có thể mở thiết bị:
+Kiểm tra `vbot_alsa_open_allowed` phải nằm ở tất cả các đường có thể mở thiết bị:
 
-- `do_open_device()` dùng cho phiên phát và Enable;
+- `do_open()`/`open_alsa_device()` dùng cho phiên phát và Enable;
 - handle tạm trong `get_permissible_configuration_settings()`;
 - handle tạm trong `get_configuration()`;
 - luồng `alsa_buffer_monitor_thread_code()` khi `keep_dac_busy` được bật.
