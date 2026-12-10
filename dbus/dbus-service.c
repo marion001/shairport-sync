@@ -25,14 +25,16 @@
  */
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#ifdef CONFIG_ALSA
+#endif
 
 #include "common.h"
-#include "audio.h"
 #include "player.h"
 #include "rtsp.h"
 
@@ -431,9 +433,11 @@ static gboolean on_handle_enable_open_alsa(ShairportSyncRemoteControl *skeleton,
   if (!vbot_require_alsa(invocation))
     return TRUE;
 #ifdef CONFIG_ALSA
-  if (vbot_alsa_set_enabled(1) != 0) {
+  int ret = vbot_alsa_set_enabled(1);
+  if (ret != 0) {
     g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
-                                          "Could not open the ALSA output device.");
+                                          "Could not open the ALSA output device: %s",
+                                          g_strerror(ret < 0 ? -ret : ret));
     return TRUE;
   }
 #endif
@@ -447,9 +451,11 @@ static gboolean on_handle_disable_open_alsa(ShairportSyncRemoteControl *skeleton
   if (!vbot_require_alsa(invocation))
     return TRUE;
 #ifdef CONFIG_ALSA
-  if (vbot_alsa_set_enabled(0) != 0) {
+  int ret = vbot_alsa_set_enabled(0);
+  if (ret != 0) {
     g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
-                                          "Could not close the ALSA output device.");
+                                          "Could not close the ALSA output device: %s",
+                                          g_strerror(ret < 0 ? -ret : ret));
     return TRUE;
   }
 #endif
@@ -1277,8 +1283,10 @@ static void on_dbus_bus_acquired(GDBusConnection *connection, const gchar *name,
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-fast-forward",
                    G_CALLBACK(on_handle_fast_forward), NULL);
 
-  g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-mute", G_CALLBACK(on_handle_mute),
-                   NULL);
+  g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-rewind",
+                   G_CALLBACK(on_handle_rewind), NULL);
+  g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-mute",
+                   G_CALLBACK(on_handle_mute), NULL);
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-unmute",
                    G_CALLBACK(on_handle_unmute), NULL);
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-change-volume",
@@ -1287,9 +1295,6 @@ static void on_dbus_bus_acquired(GDBusConnection *connection, const gchar *name,
                    G_CALLBACK(on_handle_enable_open_alsa), NULL);
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-disable-open-alsa",
                    G_CALLBACK(on_handle_disable_open_alsa), NULL);
-
-  g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-rewind",
-                   G_CALLBACK(on_handle_rewind), NULL);
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-toggle-mute",
                    G_CALLBACK(on_handle_toggle_mute), NULL);
   g_signal_connect(shairportSyncRemoteControlSkeleton, "handle-next", G_CALLBACK(on_handle_next),
@@ -1359,16 +1364,19 @@ static void on_dbus_name_lost(GDBusConnection *connection, const gchar *name,
     // Another instance of Shairport Sync owns the name. Rather than wait in the queue for it,
     // which would leave this instance without an interface until the other one exits, add this
     // instance's process ID to the name, e.g. "org.gnome.ShairportSync.i1234".
-    debug(1, "\"%s\" is already in use -- looking for \"%s\" instead.", name, pid_name);
-    g_bus_unown_name(ownerID);
+    debug(2, "could not acquire a Shairport Sync native D-Bus interface named \"%s\" on the %s bus. Trying \"%s\" instead.", name,
+         (dbus_bus_type == G_BUS_TYPE_SESSION) ? "session" : "system", pid_name);
+    // g_bus_unown_name(ownerID);
     ownerID = g_bus_own_name(dbus_bus_type, pid_name, G_BUS_NAME_OWNER_FLAGS_NONE,
                              on_dbus_bus_acquired, on_dbus_name_acquired, on_dbus_name_lost, NULL,
                              NULL);
     free(pid_name);
   } else {
-    warn("could not acquire a Shairport Sync native D-Bus interface \"%s\" on the %s bus.", name,
+    debug(2, "could not acquire a Shairport Sync native D-Bus interface \"%s\" on the %s bus.", name,
          (dbus_bus_type == G_BUS_TYPE_SESSION) ? "session" : "system");
-    ownerID = 0;
+    warn("could not acquire a Shairport Sync native D-Bus interface on the %s bus.",
+         (dbus_bus_type == G_BUS_TYPE_SESSION) ? "session" : "system");
+    // ownerID = 0;
   }
 }
 
@@ -1387,7 +1395,7 @@ int start_dbus_service() {
 
   free(bus_name);
   bus_name = dbus_bus_name("org.gnome.ShairportSync", config.dbus_nametag);
-  debug(1, "Looking for a Shairport Sync native D-Bus interface \"%s\" on the %s bus.", bus_name,
+  debug(2, "Looking for a Shairport Sync native D-Bus interface \"%s\" on the %s bus.", bus_name,
         (dbus_bus_type == G_BUS_TYPE_SESSION) ? "session" : "system");
   ownerID = g_bus_own_name(dbus_bus_type, bus_name, G_BUS_NAME_OWNER_FLAGS_NONE,
                            on_dbus_bus_acquired, on_dbus_name_acquired, on_dbus_name_lost, NULL,

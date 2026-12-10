@@ -33,9 +33,7 @@
 #include <memory.h>
 #include <pthread.h>
 #include <stdio.h>
-#include <stdint.h>
 #include <unistd.h>
-#include <math.h>
 
 
 #include "activity_monitor.h"
@@ -238,10 +236,13 @@ static int permissible_configuration_check_done = 0;
 static uint16_t permissible_configurations[SPS_RATE_HIGHEST + 1][SPS_FORMAT_HIGHEST_NATIVE + 1]
                                           [8 + 1];
 
-// Runtime VBot PCM controls; all accesses are protected by alsa_mutex.
+// Runtime VBot PCM controls. Access is protected by alsa_mutex.
 static int vbot_alsa_open_allowed = 1;
 static int vbot_alsa_muted = 0;
 static double vbot_alsa_gain = 1.0;
+
+static int get_permissible_configuration_settings(void);
+static int alsa_device_init(void);
 
 void vbot_alsa_set_mute(int muted) {
   pthread_mutex_lock(&alsa_mutex);
@@ -259,9 +260,6 @@ void vbot_alsa_set_volume(double percent) {
     vbot_alsa_gain = percent / 100.0;
   pthread_mutex_unlock(&alsa_mutex);
 }
-
-static int get_permissible_configuration_settings();
-static int alsa_device_init();
 
 int vbot_alsa_set_enabled(int enabled) {
   int ret = 0;
@@ -312,11 +310,10 @@ static int get_permissible_configuration_settings() {
     snd_pcm_info_alloca(&local_alsa_info);
     pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
     snd_pcm_t *temporary_alsa_handle = NULL;
-    if (!vbot_alsa_open_allowed) {
+    if (!vbot_alsa_open_allowed)
       ret = -ECANCELED;
-    } else {
+    else
       ret = snd_pcm_open(&temporary_alsa_handle, alsa_out_dev, SND_PCM_STREAM_PLAYBACK, 0);
-    }
     if (ret == 0) {
       snd_pcm_type_t device_type = snd_pcm_type(temporary_alsa_handle);
       ret = snd_pcm_info(temporary_alsa_handle, local_alsa_info);
@@ -509,8 +506,6 @@ static int get_permissible_configuration_settings() {
       }
     }
     pthread_cleanup_pop(1); // unlock the mutex
-    if (ret == -ECANCELED)
-      return ret;
     if (ret != 0) {
       char errorstring[1024];
       strerror_r(-ret, (char *)errorstring, sizeof(errorstring));
@@ -759,6 +754,8 @@ static int do_snd_mixer_selem_set_playback_dB_all(snd_mixer_elem_t *mix_elem, do
 static int actual_open_alsa_device() {
   // the alsa mutex is already acquired when this is called
   int result = 0;
+  if (!vbot_alsa_open_allowed)
+    return -ECANCELED;
   if (current_encoded_output_format != 0) {
 
     unsigned int rate = RATE_FROM_ENCODED_FORMAT(current_encoded_output_format);
@@ -1664,7 +1661,10 @@ static int configure(int32_t requested_encoded_format, char **channel_map) {
   int oldState;
   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState); // make this un-cancellable
   pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
-  if (current_encoded_output_format != requested_encoded_format) {
+
+  if (!vbot_alsa_open_allowed) {
+    response = -ECANCELED;
+  } else if (current_encoded_output_format != requested_encoded_format) {
     if (current_encoded_output_format == 0)
       debug(2, "alsa: setting output configuration to %s.",
             short_format_description(requested_encoded_format));
@@ -2040,9 +2040,6 @@ static int do_play(void *buf, int samples) {
   int ret = 0;
   if ((samples != 0) && (buf != NULL)) {
 
-    if (alsa_handle == NULL)
-      return -ENODEV;
-
     int oldState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState); // make this un-cancellable
 
@@ -2067,70 +2064,56 @@ static int do_play(void *buf, int samples) {
       sps_format_t sample_format =
           (sps_format_t)FORMAT_FROM_ENCODED_FORMAT(current_encoded_output_format);
       snd_pcm_format_t alsa_format = fr[sample_format].alsa_code;
-      size_t physical_width = (size_t)snd_pcm_format_physical_width(alsa_format);
-      if ((vbot_alsa_muted || vbot_alsa_gain != 1.0) &&
-          current_encoded_output_format != 0) {
-        if (physical_width == 0 || (physical_width % 8) != 0 ||
-            current_encoded_output_format == 0) {
+      int physical_width = snd_pcm_format_physical_width(alsa_format);
+      if ((vbot_alsa_muted || vbot_alsa_gain != 1.0) && current_encoded_output_format != 0) {
+        int width = snd_pcm_format_width(alsa_format);
+        int is_unsigned = snd_pcm_format_signed(alsa_format) == 0;
+        int endian = snd_pcm_format_big_endian(alsa_format);
+        size_t sample_bytes = physical_width > 0 ? (size_t)physical_width / 8 : 0;
+        unsigned int channels = CHANNELS_FROM_ENCODED_FORMAT(current_encoded_output_format);
+        size_t total_bytes = (size_t)samples * channels * sample_bytes;
+        if (sample_bytes == 0 || (physical_width % 8) != 0 || width <= 0 || width > 32 ||
+            sample_bytes > 4 || endian < 0) {
           ret = -EINVAL;
+        } else if ((scaled_buf = malloc(total_bytes)) == NULL) {
+          ret = -ENOMEM;
         } else {
-          unsigned int channels = CHANNELS_FROM_ENCODED_FORMAT(current_encoded_output_format);
-          size_t sample_bytes = (size_t)physical_width / 8;
-          size_t total_bytes = (size_t)samples * channels * sample_bytes;
-          scaled_buf = malloc(total_bytes);
-          if (scaled_buf == NULL) {
-            ret = -ENOMEM;
-          } else {
-            memcpy(scaled_buf, buf, total_bytes);
-            if (vbot_alsa_muted) {
-              memset(scaled_buf, 0, total_bytes);
-              if (alsa_format == SND_PCM_FORMAT_U8)
-                memset(scaled_buf, 128, total_bytes);
-            } else {
-              int width = snd_pcm_format_width(alsa_format);
-              int is_unsigned = snd_pcm_format_signed(alsa_format) == 0;
-              int is_big_endian = snd_pcm_format_big_endian(alsa_format) == 1;
-              if (width <= 0 || width > 32 || sample_bytes > 4) {
-                free(scaled_buf);
-                scaled_buf = NULL;
-                ret = -EINVAL;
-              } else {
-                unsigned int shift = (unsigned int)(sample_bytes * 8 - width);
-                int64_t midpoint = INT64_C(1) << (width - 1);
-                for (size_t offset = 0; offset < total_bytes; offset += sample_bytes) {
-                  uint32_t raw = 0;
-                  for (size_t byte = 0; byte < sample_bytes; byte++) {
-                    size_t index = is_big_endian ? byte : (sample_bytes - 1 - byte);
-                    raw = (raw << 8) | ((unsigned char *)scaled_buf)[offset + index];
-                  }
-                  uint32_t sample_value = raw >> shift;
-                  int64_t value;
-                  if (is_unsigned)
-                    value = (int64_t)sample_value - midpoint;
-                  else if (sample_value & (uint32_t)midpoint)
-                    value = (int64_t)sample_value - (INT64_C(1) << width);
-                  else
-                    value = (int64_t)sample_value;
-                  value = (int64_t)(value * vbot_alsa_gain);
-                  if (is_unsigned)
-                    value += midpoint;
-                  int64_t max_value = (INT64_C(1) << width) - 1;
-                  if (value < (is_unsigned ? 0 : -midpoint))
-                    value = is_unsigned ? 0 : -midpoint;
-                  if (value > (is_unsigned ? max_value : midpoint - 1))
-                    value = is_unsigned ? max_value : midpoint - 1;
-                  raw = ((uint32_t)value) << shift;
-                  for (size_t byte = 0; byte < sample_bytes; byte++) {
-                    size_t index = is_big_endian ? (sample_bytes - 1 - byte) : byte;
-                    ((unsigned char *)scaled_buf)[offset + index] = (unsigned char)(raw & 0xff);
-                    raw >>= 8;
-                  }
-                }
-              }
+          memcpy(scaled_buf, buf, total_bytes);
+          unsigned int shift = (unsigned int)(sample_bytes * 8 - (size_t)width);
+          int64_t midpoint = INT64_C(1) << (width - 1);
+          for (size_t offset = 0; offset < total_bytes; offset += sample_bytes) {
+            uint32_t raw = 0;
+            for (size_t byte = 0; byte < sample_bytes; byte++) {
+              size_t index = endian ? byte : sample_bytes - 1 - byte;
+              raw = (raw << 8) | ((unsigned char *)scaled_buf)[offset + index];
             }
-            if (scaled_buf != NULL)
-              write_buf = scaled_buf;
+            uint32_t sample_value = raw >> shift;
+            int64_t value;
+            if (vbot_alsa_muted) {
+              value = is_unsigned ? midpoint : 0;
+            } else if (is_unsigned) {
+              value = (int64_t)sample_value - midpoint;
+              value = (int64_t)(value * vbot_alsa_gain) + midpoint;
+            } else {
+              value = (sample_value & (uint32_t)midpoint)
+                          ? (int64_t)sample_value - (INT64_C(1) << width)
+                          : (int64_t)sample_value;
+              value = (int64_t)(value * vbot_alsa_gain);
+            }
+            int64_t min_value = is_unsigned ? 0 : -midpoint;
+            int64_t max_value = is_unsigned ? (INT64_C(1) << width) - 1 : midpoint - 1;
+            if (value < min_value)
+              value = min_value;
+            if (value > max_value)
+              value = max_value;
+            raw = ((uint32_t)value) << shift;
+            for (size_t byte = 0; byte < sample_bytes; byte++) {
+              size_t index = endian ? sample_bytes - 1 - byte : byte;
+              ((unsigned char *)scaled_buf)[offset + index] = (unsigned char)(raw & 0xff);
+              raw >>= 8;
+            }
           }
+          write_buf = scaled_buf;
         }
       }
       if (ret == 0)
@@ -2286,7 +2269,9 @@ static int play(void *buf, int samples, __attribute__((unused)) int sample_type,
 
   pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
 
-  if (alsa_backend_state == abm_disconnected) {
+  if (!vbot_alsa_open_allowed) {
+    ret = -ECANCELED;
+  } else if (alsa_backend_state == abm_disconnected) {
     ret = do_open();
     if (ret == 0)
       debug(2, "alsa: play() -- opened output device");
@@ -2413,10 +2398,16 @@ static void *alsa_buffer_monitor_thread_code(__attribute__((unused)) void *arg) 
 
   debug(1, "alsa: get initial disable standby parameters for rate/channels: %u/%u.",
         disable_standby_mode_default_rate, disable_standby_mode_default_channels);
+vbot_monitor_retry_configuration:
   while (get_permissible_configuration_settings() != 0) {
+    if (!vbot_alsa_open_allowed)
+      break;
     debug(1, "wait 50 ms to check again for success");
     usleep(50000);
   }
+
+  if (!vbot_alsa_open_allowed)
+    goto vbot_monitor_wait_for_enable;
 
   current_encoded_output_format =
       get_configuration(disable_standby_mode_default_channels, disable_standby_mode_default_rate,
@@ -2427,6 +2418,15 @@ static void *alsa_buffer_monitor_thread_code(__attribute__((unused)) void *arg) 
 
   // if too many play errors occur early on, we will turn off the disable standby mode
   while (error_detected == 0) {
+    if (!vbot_alsa_open_allowed) {
+      pthread_mutex_lock(&alsa_mutex);
+      if (alsa_handle != NULL)
+        do_close();
+      pthread_mutex_unlock(&alsa_mutex);
+      while (!vbot_alsa_open_allowed)
+        usleep(10000);
+      goto vbot_monitor_retry_configuration;
+    }
     int keep_dac_busy_has_just_gone_off = 0;
     if (okb != config.keep_dac_busy) {
       if ((okb != 0) && (config.keep_dac_busy == 0)) {
@@ -2448,7 +2448,8 @@ static void *alsa_buffer_monitor_thread_code(__attribute__((unused)) void *arg) 
             sleep_time_actual_ns * 0.000000001, config.disable_standby_mode_silence_scan_interval);
     pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
     // check possible state transitions here
-    if ((alsa_backend_state == abm_disconnected) && (config.keep_dac_busy != 0)) {
+    if ((alsa_backend_state == abm_disconnected) && (config.keep_dac_busy != 0) &&
+        vbot_alsa_open_allowed) {
       // open the dac and move to abm_connected mode
       if (do_open() == 0) {
         debug(2,
@@ -2558,7 +2559,12 @@ static void *alsa_buffer_monitor_thread_code(__attribute__((unused)) void *arg) 
     usleep(sleep_time_us); // has a cancellation point in it
     sleep_time_actual_ns = get_absolute_time_in_ns() - tsb;
   }
-  pthread_exit(NULL);
+  return NULL;
+
+vbot_monitor_wait_for_enable:
+  while (!vbot_alsa_open_allowed)
+    usleep(10000);
+  goto vbot_monitor_retry_configuration;
 }
 
 static int32_t get_configuration(unsigned int channels, unsigned int rate, unsigned int format) {
@@ -2579,7 +2585,7 @@ static int32_t get_configuration(unsigned int channels, unsigned int rate, unsig
       strerror_r(-response, (char *)errorstring, sizeof(errorstring));
       debug(1, "error %d closing probed alsa output device \"%s\".", -response, alsa_out_dev);
     }
-  } else if ((response == -EBUSY) && vbot_alsa_open_allowed) {
+  } else if (response == -EBUSY) {
     response = 0; // busy is okay -- it means the device exists
   } else {
     char errorstring[1024];
@@ -2590,7 +2596,7 @@ static int32_t get_configuration(unsigned int channels, unsigned int rate, unsig
           alsa_out_dev, -response, errorstring);
   }
   // if we can access the device, then search for configurations
-  if ((response == 0) && vbot_alsa_open_allowed)
+  if (response == 0)
     response = search_for_suitable_configuration(channels, rate, format, &check_configuration);
   pthread_mutex_unlock(&alsa_mutex);
   return response;
