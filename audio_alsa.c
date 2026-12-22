@@ -243,6 +243,7 @@ static double vbot_alsa_gain = 1.0;
 
 static int get_permissible_configuration_settings(void);
 static int alsa_device_init(void);
+static int32_t get_configuration_locked(unsigned int channels, unsigned int rate, unsigned int format);
 
 void vbot_alsa_set_mute(int muted) {
   pthread_mutex_lock(&alsa_mutex);
@@ -263,33 +264,30 @@ void vbot_alsa_set_volume(double percent) {
 
 int vbot_alsa_set_enabled(int enabled) {
   int ret = 0;
-  if (enabled != 0) {
-    pthread_mutex_lock(&alsa_mutex);
-    int check_needed = (permissible_configuration_check_done == 0);
-    pthread_mutex_unlock(&alsa_mutex);
-    if (check_needed != 0) {
-      ret = get_permissible_configuration_settings();
-      if (ret != 0)
-        return ret;
-    }
-  }
   pthread_mutex_lock(&alsa_mutex);
+  if (enabled) {
+    vbot_alsa_open_allowed = 1;
+    pthread_mutex_unlock(&alsa_mutex);
+    ret = get_permissible_configuration_settings();
+    if (ret != 0)
+      return ret;
+    pthread_mutex_lock(&alsa_mutex);
+  }
   if (enabled == 0) {
     vbot_alsa_open_allowed = 0;
     if (alsa_handle != NULL)
       ret = do_close();
   } else {
-    vbot_alsa_open_allowed = 1;
     if (alsa_device_initialised == 0) {
       alsa_device_init();
       alsa_device_initialised = 1;
     }
     if (current_encoded_output_format == 0) {
-      int32_t format = get_configuration(disable_standby_mode_default_channels,
+      int32_t format = get_configuration_locked(disable_standby_mode_default_channels,
                                          disable_standby_mode_default_rate,
                                          disable_standby_mode_default_format);
-      if (format == 0)
-        ret = -EINVAL;
+      if (format <= 0)
+        ret = format ? format : -EINVAL;
       else
         current_encoded_output_format = format;
     }
@@ -302,18 +300,17 @@ int vbot_alsa_set_enabled(int enabled) {
 
 static int get_permissible_configuration_settings() {
   int ret = 0;
-  if (permissible_configuration_check_done == 0) {
+  pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
+  if (!vbot_alsa_open_allowed)
+    ret = -ECANCELED;
+  else if (permissible_configuration_check_done == 0) {
     uint64_t hto = get_absolute_time_in_ns();
     snd_pcm_hw_params_t *local_alsa_params = NULL;
     snd_pcm_hw_params_alloca(&local_alsa_params);
     snd_pcm_info_t *local_alsa_info;
     snd_pcm_info_alloca(&local_alsa_info);
-    pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
     snd_pcm_t *temporary_alsa_handle = NULL;
-    if (!vbot_alsa_open_allowed)
-      ret = -ECANCELED;
-    else
-      ret = snd_pcm_open(&temporary_alsa_handle, alsa_out_dev, SND_PCM_STREAM_PLAYBACK, 0);
+    ret = snd_pcm_open(&temporary_alsa_handle, alsa_out_dev, SND_PCM_STREAM_PLAYBACK, 0);
     if (ret == 0) {
       snd_pcm_type_t device_type = snd_pcm_type(temporary_alsa_handle);
       ret = snd_pcm_info(temporary_alsa_handle, local_alsa_info);
@@ -355,12 +352,12 @@ static int get_permissible_configuration_settings() {
                    "will be used.");
           for (c = 3; c <= 8; c++)
             config.channel_set &=
-                ~(1 << c); // the pi built-in jack DAC can't accommodate this number of channels
+                ~(1u << c); // the pi built-in jack DAC can't accommodate this number of channels
         }
         for (c = 1; c <= 8; c++) {
           // if it's in the channel set -- either due to a setting in the configuration file or by
           // default, check it...
-          if ((config.channel_set & (1 << c)) != 0) {
+          if ((config.channel_set & (1u << c)) != 0) {
             snd_pcm_hw_free(temporary_alsa_handle); // remove any previous configurations
             ret = snd_pcm_hw_params_any(temporary_alsa_handle, local_alsa_params);
             if (ret < 0)
@@ -374,7 +371,7 @@ static int get_permissible_configuration_settings() {
               // the device can't handle this number of channels
               debug(4, "\"%s\" can not handle %u channels.", alsa_out_dev, c);
               config.channel_set &=
-                  ~(1 << c); // the alsa device can't accommodate this number of channels
+                  ~(1u << c); // the alsa device can't accommodate this number of channels
             }
           }
         }
@@ -505,7 +502,6 @@ static int get_permissible_configuration_settings() {
         ret = 0; // all good here, even if the last ret was an error
       }
     }
-    pthread_cleanup_pop(1); // unlock the mutex
     if (ret != 0) {
       char errorstring[1024];
       strerror_r(-ret, (char *)errorstring, sizeof(errorstring));
@@ -517,6 +513,7 @@ static int get_permissible_configuration_settings() {
             "get_permissible_configuration_settings: permissible configurations check took %f ms.",
             0.000001 * hot);
   }
+  pthread_cleanup_pop(1);
   return ret;
 }
 
@@ -1712,11 +1709,13 @@ static void deinit(void) {
 }
 
 static int prepare() {
+  pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
   if (alsa_device_initialised == 0) {
     debug(2, "alsa: prepare() calling alsa_device_init.");
     alsa_device_init();
     alsa_device_initialised = 1;
   }
+  pthread_cleanup_pop(1);
   return get_permissible_configuration_settings();
 }
 
@@ -2068,18 +2067,20 @@ static int do_play(void *buf, int samples) {
       if ((vbot_alsa_muted || vbot_alsa_gain != 1.0) && current_encoded_output_format != 0) {
         int width = snd_pcm_format_width(alsa_format);
         int is_unsigned = snd_pcm_format_signed(alsa_format) == 0;
-        int endian = snd_pcm_format_big_endian(alsa_format);
+        int endian = physical_width == 8 ? 0 : snd_pcm_format_big_endian(alsa_format);
         size_t sample_bytes = physical_width > 0 ? (size_t)physical_width / 8 : 0;
         unsigned int channels = CHANNELS_FROM_ENCODED_FORMAT(current_encoded_output_format);
         size_t total_bytes = (size_t)samples * channels * sample_bytes;
         if (sample_bytes == 0 || (physical_width % 8) != 0 || width <= 0 || width > 32 ||
-            sample_bytes > 4 || endian < 0) {
+            sample_bytes > 4 || width > physical_width || endian < 0 || samples < 0 ||
+            !channels || (size_t)samples > SIZE_MAX / channels / sample_bytes) {
           ret = -EINVAL;
         } else if ((scaled_buf = malloc(total_bytes)) == NULL) {
           ret = -ENOMEM;
         } else {
           memcpy(scaled_buf, buf, total_bytes);
-          unsigned int shift = (unsigned int)(sample_bytes * 8 - (size_t)width);
+          // ALSA S24_LE/BE stores 24 significant bits in the low bits of a 32-bit word.
+          uint32_t mask = UINT32_MAX >> (32 - width);
           int64_t midpoint = INT64_C(1) << (width - 1);
           for (size_t offset = 0; offset < total_bytes; offset += sample_bytes) {
             uint32_t raw = 0;
@@ -2087,7 +2088,7 @@ static int do_play(void *buf, int samples) {
               size_t index = endian ? byte : sample_bytes - 1 - byte;
               raw = (raw << 8) | ((unsigned char *)scaled_buf)[offset + index];
             }
-            uint32_t sample_value = raw >> shift;
+            uint32_t sample_value = raw & mask;
             int64_t value;
             if (vbot_alsa_muted) {
               value = is_unsigned ? midpoint : 0;
@@ -2106,7 +2107,7 @@ static int do_play(void *buf, int samples) {
               value = min_value;
             if (value > max_value)
               value = max_value;
-            raw = ((uint32_t)value) << shift;
+            raw = (uint32_t)value & mask;
             for (size_t byte = 0; byte < sample_bytes; byte++) {
               size_t index = endian ? sample_bytes - 1 - byte : byte;
               ((unsigned char *)scaled_buf)[offset + index] = (unsigned char)(raw & 0xff);
@@ -2398,35 +2399,30 @@ static void *alsa_buffer_monitor_thread_code(__attribute__((unused)) void *arg) 
 
   debug(1, "alsa: get initial disable standby parameters for rate/channels: %u/%u.",
         disable_standby_mode_default_rate, disable_standby_mode_default_channels);
-vbot_monitor_retry_configuration:
-  while (get_permissible_configuration_settings() != 0) {
-    if (!vbot_alsa_open_allowed)
-      break;
-    debug(1, "wait 50 ms to check again for success");
-    usleep(50000);
+  int32_t initial_format = 0;
+  while (initial_format <= 0) {
+    if (get_permissible_configuration_settings() == 0) {
+      pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
+      if (vbot_alsa_open_allowed) {
+        if (current_encoded_output_format == 0) {
+          int32_t candidate = get_configuration_locked(disable_standby_mode_default_channels,
+              disable_standby_mode_default_rate, disable_standby_mode_default_format);
+          if (candidate > 0)
+            current_encoded_output_format = candidate;
+        }
+        initial_format = current_encoded_output_format;
+      }
+      pthread_cleanup_pop(1);
+    }
+    if (initial_format <= 0)
+      usleep(50000);
   }
 
-  if (!vbot_alsa_open_allowed)
-    goto vbot_monitor_wait_for_enable;
-
-  current_encoded_output_format =
-      get_configuration(disable_standby_mode_default_channels, disable_standby_mode_default_rate,
-                        disable_standby_mode_default_format);
-
   debug(1, "alsa: disable standby initial parameters: %s.",
-        short_format_description(current_encoded_output_format));
+        short_format_description(initial_format));
 
   // if too many play errors occur early on, we will turn off the disable standby mode
   while (error_detected == 0) {
-    if (!vbot_alsa_open_allowed) {
-      pthread_mutex_lock(&alsa_mutex);
-      if (alsa_handle != NULL)
-        do_close();
-      pthread_mutex_unlock(&alsa_mutex);
-      while (!vbot_alsa_open_allowed)
-        usleep(10000);
-      goto vbot_monitor_retry_configuration;
-    }
     int keep_dac_busy_has_just_gone_off = 0;
     if (okb != config.keep_dac_busy) {
       if ((okb != 0) && (config.keep_dac_busy == 0)) {
@@ -2435,11 +2431,6 @@ vbot_monitor_retry_configuration:
       debug(2, "keep_dac_busy is now \"%s\"", config.keep_dac_busy == 0 ? "no" : "yes");
       okb = config.keep_dac_busy;
     }
-    if ((config.keep_dac_busy != 0) && (alsa_device_initialised == 0)) {
-      debug(2, "alsa: alsa_buffer_monitor_thread_code() preparing for use and initialising.");
-      alsa_device_init();
-      alsa_device_initialised = 1;
-    }
     int sleep_time_us = (int)(config.disable_standby_mode_silence_scan_interval * 1000000);
     if (sleep_time_actual_ns > ((8 * sleep_time_us * 1000) / 4))
       debug(1,
@@ -2447,6 +2438,10 @@ vbot_monitor_retry_configuration:
             "Disabling standby may not work properly!",
             sleep_time_actual_ns * 0.000000001, config.disable_standby_mode_silence_scan_interval);
     pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
+    if (vbot_alsa_open_allowed && config.keep_dac_busy && !alsa_device_initialised) {
+      alsa_device_init();
+      alsa_device_initialised = 1;
+    }
     // check possible state transitions here
     if ((alsa_backend_state == abm_disconnected) && (config.keep_dac_busy != 0) &&
         vbot_alsa_open_allowed) {
@@ -2561,21 +2556,22 @@ vbot_monitor_retry_configuration:
   }
   return NULL;
 
-vbot_monitor_wait_for_enable:
-  while (!vbot_alsa_open_allowed)
-    usleep(10000);
-  goto vbot_monitor_retry_configuration;
 }
 
 static int32_t get_configuration(unsigned int channels, unsigned int rate, unsigned int format) {
+  int32_t result = -ECANCELED;
+  pthread_mutex_lock_and_cleanup_push(&alsa_mutex);
+  result = get_configuration_locked(channels, rate, format);
+  pthread_cleanup_pop(1);
+  return result;
+}
+
+static int32_t get_configuration_locked(unsigned int channels, unsigned int rate, unsigned int format) {
   // pass in SPS_FORMAT_AUTO because we want the best (deepest) format.
 
   // first, check that the device is there!
-  pthread_mutex_lock(&alsa_mutex);
-  if (!vbot_alsa_open_allowed) {
-    pthread_mutex_unlock(&alsa_mutex);
+  if (!vbot_alsa_open_allowed)
     return -ECANCELED;
-  }
   snd_pcm_t *temp_alsa_handle = NULL;
   int response = snd_pcm_open(&temp_alsa_handle, alsa_out_dev, SND_PCM_STREAM_PLAYBACK, 0);
   if ((response == 0) && (temp_alsa_handle != NULL)) {
@@ -2598,6 +2594,5 @@ static int32_t get_configuration(unsigned int channels, unsigned int rate, unsig
   // if we can access the device, then search for configurations
   if (response == 0)
     response = search_for_suitable_configuration(channels, rate, format, &check_configuration);
-  pthread_mutex_unlock(&alsa_mutex);
   return response;
 }

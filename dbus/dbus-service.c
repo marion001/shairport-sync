@@ -31,8 +31,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef CONFIG_ALSA
-#endif
 
 #include "common.h"
 #include "player.h"
